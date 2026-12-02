@@ -36,8 +36,9 @@ function client(): S3Client {
         region,
         forcePathStyle: true,
         credentials: { accessKeyId, secretAccessKey },
-        // Supabase rejects the CRC32 headers the SDK now adds by default, and
-        // a stalled socket must not wedge the shared write queue forever.
+        // Supabase S3 gateway requires unsigned payload or V4 compatibility,
+        // and rejects extra signing headers calculated by AWS SDK v3.
+        sha256: undefined,
         requestChecksumCalculation: "WHEN_REQUIRED",
         responseChecksumValidation: "WHEN_REQUIRED",
         requestHandler: { requestTimeout: 10_000, connectionTimeout: 2_000 },
