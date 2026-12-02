@@ -32,7 +32,9 @@ The image uses Next.js standalone output, so only the built server and its
 traced dependencies ship. `.env` is loaded at runtime (never baked into the
 image); set all five `SUPABASE_S3_*` variables or none — a partial set fails
 fast. Local JSON stores live on the `app-data` volume, so
-`docker compose down` keeps them (`down -v` deletes them).
+`docker compose down` keeps them (`down -v` deletes them). Publish with
+`docker compose push` after building; set `IMAGE_TAG` to override the default
+`latest` tag.
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 

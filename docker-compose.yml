@@ -3,7 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: mock-api:local
+    # Override the tag with IMAGE_TAG=... ; publish with `docker compose push`.
+    image: kamikaza21/mock-nextjs:${IMAGE_TAG:-latest}
     ports:
       - "3000:3000"
     # Secrets stay out of the image; copy .env.sample to .env first.
