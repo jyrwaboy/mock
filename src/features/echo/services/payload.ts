@@ -1,8 +1,12 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { PayloadRegistry } from "@/src/features/echo/types";
+import {
+  deleteJson,
+  enqueueWrite,
+  readJson,
+  writeJson,
+} from "@/src/shared/lib/storage/json-store";
 
 /**
  * Route prefix stripped from captured payload keys so a request path and the
@@ -12,6 +16,9 @@ const ECHO_PREFIX = "/api/echo";
 
 /** File name of the JSON document that persists captured payloads. */
 const PAYLOAD_FILE = "payload.json";
+
+/** Object key of the payload document inside the storage bucket. */
+const PAYLOAD_OBJECT_KEY = "echo/payload.json";
 
 /**
  * Normalizes a captured request path into a payload registry key.
@@ -77,111 +84,40 @@ export function payloadFilePath(): string {
 }
 
 /**
- * Reads and parses the persisted payload file.
+ * Reads and parses the persisted payload document from S3 or the local file.
  *
- * A missing file yields an empty registry; a corrupt file logs a warning and
- * also yields an empty registry so a bad file never crashes the API. Never
- * throws.
+ * A missing document yields an empty registry; unparseable JSON logs a warning
+ * and also yields an empty registry. Configuration and I/O errors propagate.
  *
- * @param filePath - Absolute path of the payload JSON file to read.
+ * @param filePath - Local path of the payload JSON file.
  * @returns The parsed registry, or `{}` when absent or unparseable.
  */
 async function loadFromFile(filePath: string): Promise<PayloadRegistry> {
-  let raw: string;
+  let parsed: unknown;
   try {
-    // The path may be overridden via PAYLOAD_DATA_DIR or ECHO_REGISTRY_FILE, so
-    // Turbopack's trace analysis cannot statically scope it; the default is
-    // already scoped to the project `data/` dir, so opt out of whole-project
-    // tracing here.
-    raw = await readFile(/*turbopackIgnore: true*/ filePath, "utf8");
-  } catch {
-    return {};
-  }
-
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as PayloadRegistry;
-    }
-  } catch {
-    console.warn(`[echo] Ignoring corrupt payload file at ${filePath}`);
-  }
-
-  return {};
-}
-
-/**
- * Tail of the in-process write queue.
- *
- * `writePayload` is a read-modify-write cycle: it loads the whole registry,
- * merges one key, and writes the result back. Run concurrently, each call
- * would load a snapshot taken before its neighbours wrote and then persist
- * only its own key, so captures aimed at *different* paths would silently
- * discard one another. Chaining the cycles through this promise makes each one
- * observe the previous one's result.
- *
- * Scoped to the process on purpose — a mock server is a single Node process,
- * and a cross-process lock would buy nothing here.
- */
-let writeChain: Promise<void> = Promise.resolve();
-
-/**
- * Runs `task` after every write already queued, and queues it for the ones
- * that follow.
- *
- * A rejected task must not stall the queue, so the chain is advanced past the
- * failure while the caller still receives the original rejection.
- */
-function enqueueWrite(task: () => Promise<void>): Promise<void> {
-  const result = writeChain.then(task);
-  writeChain = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  return result;
-}
-
-/**
- * Atomically writes the whole payload registry to the JSON file.
- *
- * Writes to a sibling temp file first, then renames it over the target so a
- * crash mid-write can never leave a truncated file behind. Creates parent
- * directories as needed.
- *
- * The temp name carries a random suffix rather than a fixed `.tmp`: two
- * captures dispatched concurrently would otherwise share one temp path, and
- * the loser's `rename` would fail with `ENOENT` while the two interleaved
- * writes could produce a file that no longer parses — which reads back as an
- * empty store, silently discarding every capture. A unique name per write
- * makes concurrent writes independent, leaving a benign last-writer-wins.
- *
- * @param filePath - Absolute path of the payload JSON file to write.
- * @param registry - The full registry to serialize.
- */
-async function persist(
-  filePath: string,
-  registry: PayloadRegistry,
-): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(tmpPath, JSON.stringify(registry, null, 2), "utf8");
-    await rename(tmpPath, filePath);
+    parsed = await readJson<unknown>(filePath, PAYLOAD_OBJECT_KEY);
   } catch (error) {
-    // The rename is atomic, so a failure here leaves the live store intact.
-    // Drop the orphan so repeated failures cannot accumulate temp files.
-    await rm(tmpPath, { force: true }).catch(() => undefined);
+    if (error instanceof SyntaxError) {
+      console.warn(`[echo] Ignoring corrupt payload file at ${filePath}`);
+      return {};
+    }
     throw error;
   }
+
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed as PayloadRegistry;
+  }
+  return {};
 }
 
 /**
  * Upserts a captured payload under its normalized key and persists the store.
  *
- * Reads the existing registry, merges this value in, and rewrites the file, so
- * a repeat request to the same path replaces its payload while every other
- * key is preserved. An unparseable existing file is warned about and treated
- * as empty rather than raising.
+ * Reads the existing registry, merges this value in, and rewrites the document,
+ * so a repeat request to the same path replaces its payload while every other
+ * key is preserved. Storage is Supabase S3 in production when configured, and
+ * the local `payload.json` file otherwise. An unparseable existing document is
+ * warned about and treated as empty rather than raising.
  *
  * Concurrent calls are serialized within the process, so captures racing for
  * the store each observe their predecessors and none is silently dropped.
@@ -199,7 +135,7 @@ export async function writePayload(
   return enqueueWrite(async () => {
     const registry = await loadFromFile(filePath);
     registry[key] = value;
-    await persist(filePath, registry);
+    await writeJson(filePath, PAYLOAD_OBJECT_KEY, registry);
   });
 }
 
@@ -252,18 +188,18 @@ export async function deletePayload(key: string): Promise<boolean> {
   }
 
   delete registry[normalized];
-  await persist(filePath, registry);
+  await writeJson(filePath, PAYLOAD_OBJECT_KEY, registry);
 
   return true;
 }
 
 /**
- * Clears every captured payload by removing the persisted JSON file.
+ * Clears every captured payload by removing the persisted document.
  *
  * Counts the keys *before* clearing so callers can report how many were
  * dropped. Clearing an already empty store is not an error: it returns `0` and
  * throws nothing, which makes the call idempotent and safe to repeat in
- * setup/teardown scripts. An absent or unremovable file is non-fatal.
+ * setup/teardown scripts. An absent or unremovable document is non-fatal.
  *
  * @returns The number of keys that existed immediately before the clear.
  */
@@ -272,9 +208,9 @@ export async function clearPayloads(): Promise<number> {
   const cleared = Object.keys(await loadFromFile(filePath)).length;
 
   try {
-    await rm(filePath, { force: true });
+    await deleteJson(filePath, PAYLOAD_OBJECT_KEY);
   } catch {
-    // Best effort — an absent or unremovable file is a non-fatal condition.
+    // Best effort — an absent or unremovable document is a non-fatal condition.
   }
 
   return cleared;
