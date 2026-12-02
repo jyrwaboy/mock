@@ -3,6 +3,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # Hosting platforms reject arm64; always publish an amd64 image.
+      platforms:
+        - linux/amd64
     # Override the tag with IMAGE_TAG=... ; publish with `docker compose push`.
     image: kamikaza21/mock-nextjs:${IMAGE_TAG:-latest}
     ports:
