@@ -1,16 +1,21 @@
 # syntax=docker/dockerfile:1
 
 # Pinned so the image resolves the same lockfile semantics as local pnpm.
-FROM node:24-alpine AS base
+# Build on the host architecture: Turbopack/SWC's native binaries crash under
+# QEMU when an arm64 host cross-builds linux/amd64. Only the runtime image has
+# to match the target platform; the standalone output is plain JS plus sharp.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS base
 RUN apk add --no-cache libc6-compat \
     && corepack enable \
     && corepack prepare pnpm@10.26.0 --activate
 WORKDIR /app
 
-# Install dependencies with the committed lockfile only.
 FROM base AS deps
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+# Both arches: the build runs on the host arch, the runtime image is amd64.
+# (Node package arch names, not Docker's BUILDARCH/TARGETARCH values.)
+RUN printf 'supportedArchitectures:\n  os: [linux]\n  cpu: [arm64, x64]\n  libc: [musl]\n' >> pnpm-workspace.yaml \
+    && pnpm install --frozen-lockfile
 
 # Build the standalone server (see `output: "standalone"` in next.config.ts).
 FROM base AS builder
