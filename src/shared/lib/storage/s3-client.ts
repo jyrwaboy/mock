@@ -1,109 +1,70 @@
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  PutObjectCommand,
-  S3Client,
-} from "@aws-sdk/client-s3";
+import { createClient } from "@supabase/supabase-js";
 
-/** Env vars that must all be present before any S3 call is made. */
+/** Env vars required when Supabase Storage is enabled. */
 export const S3_ENV_KEYS = [
-  "SUPABASE_S3_ENDPOINT",
-  "SUPABASE_S3_REGION",
-  "SUPABASE_S3_ACCESS_KEY",
-  "SUPABASE_S3_SECRET_KEY",
-  "SUPABASE_S3_BUCKET",
+  "SUPABASE_URL",
+  "SUPABASE_KEY",
+  "SUPABASE_BUCKET",
 ] as const;
 
-let cached: { key: string; client: S3Client } | null = null;
+let cached: { key: string; client: ReturnType<typeof createClient> } | null = null;
 
-/**
- * Returns an S3 client for the current env, rebuilding it when the env changes.
- * The caller must have validated the env via `isS3StorageEnabled()` first, since
- * the env values are non-null asserted here.
- */
-function client(): S3Client {
-  const endpoint = process.env.SUPABASE_S3_ENDPOINT!;
-  const region = process.env.SUPABASE_S3_REGION!;
-  const accessKeyId = process.env.SUPABASE_S3_ACCESS_KEY!;
-  const secretAccessKey = process.env.SUPABASE_S3_SECRET_KEY!;
-  const key = [endpoint, region, accessKeyId, secretAccessKey].join("\u0000");
+function client() {
+  const url = process.env.SUPABASE_URL!;
+  const key = process.env.SUPABASE_KEY!;
+  const combo = `${url}\u0000${key}`;
 
-  if (cached?.key !== key) {
+  if (!cached || cached.key !== combo) {
     cached = {
-      key,
-      client: new S3Client({
-        endpoint,
-        region,
-        forcePathStyle: true,
-        credentials: { accessKeyId, secretAccessKey },
-        // Supabase rejects the CRC32 headers the SDK now adds by default, and
-        // a stalled socket must not wedge the shared write queue forever.
-        requestChecksumCalculation: "WHEN_REQUIRED",
-        responseChecksumValidation: "WHEN_REQUIRED",
-        requestHandler: { requestTimeout: 10_000, connectionTimeout: 2_000 },
+      key: combo,
+      client: createClient(url, key, {
+        auth: { persistSession: false, autoRefreshToken: false },
       }),
     };
   }
   return cached.client;
 }
 
-/** Returns the configured bucket name. */
 function bucket(): string {
-  return process.env.SUPABASE_S3_BUCKET!;
+  return process.env.SUPABASE_BUCKET || "mock";
 }
 
 /**
- * Reads an object from the bucket.
+ * Reads a JSON document object from Supabase Storage.
  *
- * @param key - Object key, e.g. `echo/registry.json`.
- * @returns The object body, or `null` when the key does not exist.
+ * @param objectKey - Storage path/key, e.g. `echo/registry.json`.
+ * @returns The object body text, or `null` when missing.
  */
-export async function s3Get(key: string): Promise<string | null> {
-  try {
-    const response = await client().send(
-      new GetObjectCommand({ Bucket: bucket(), Key: key }),
-    );
-    return (await response.Body?.transformToString()) ?? null;
-  } catch (error) {
-    const status = (error as { $metadata?: { httpStatusCode?: number } })
-      .$metadata?.httpStatusCode;
-    if (
-      error instanceof Error &&
-      (error.name === "NoSuchKey" ||
-        error.name === "NotFound" ||
-        status === 404)
-    ) {
-      return null;
-    }
-    throw error;
+export async function s3Get(objectKey: string): Promise<string | null> {
+  const { data, error } = await client().storage.from(bucket()).download(objectKey);
+  if (error || !data) {
+    return null;
+  }
+  return await data.text();
+}
+
+/**
+ * Uploads/upserts a JSON document string to Supabase Storage.
+ *
+ * @param objectKey - Storage path/key, e.g. `echo/registry.json`.
+ * @param body - The serialized JSON body.
+ */
+export async function s3Put(objectKey: string, body: string): Promise<void> {
+  const file = new Blob([body], { type: "application/json" });
+  const { error } = await client().storage
+    .from(bucket())
+    .upload(objectKey, file, { contentType: "application/json", upsert: true });
+
+  if (error) {
+    throw new Error(`Supabase storage upload failed for "${objectKey}": ${error.message}`);
   }
 }
 
 /**
- * Writes a UTF-8 JSON object to the bucket. S3 PUTs replace the whole object
- * atomically, so no temp file is needed.
+ * Deletes an object from Supabase Storage. Deleting a missing key is not an error.
  *
- * @param key - Object key, e.g. `logs.json`.
- * @param body - The serialized JSON body.
+ * @param objectKey - Storage path/key, e.g. `echo/payload.json`.
  */
-export async function s3Put(key: string, body: string): Promise<void> {
-  await client().send(
-    new PutObjectCommand({
-      Bucket: bucket(),
-      Key: key,
-      Body: body,
-      ContentType: "application/json",
-    }),
-  );
-}
-
-/**
- * Deletes an object from the bucket. Deleting a missing key is not an error.
- *
- * @param key - Object key, e.g. `echo/payload.json`.
- */
-export async function s3Delete(key: string): Promise<void> {
-  await client().send(
-    new DeleteObjectCommand({ Bucket: bucket(), Key: key }),
-  );
+export async function s3Delete(objectKey: string): Promise<void> {
+  await client().storage.from(bucket()).remove([objectKey]);
 }
