@@ -7,7 +7,6 @@ import type { EchoEntry } from "@/src/features/echo/types";
 import {
   DEFAULT_ENTRY_KEY,
   getAllEntries,
-  getEntry,
   resetStore,
   setEntry,
 } from "./store";
@@ -56,11 +55,12 @@ export function normalizeUrl(input: string): string {
  * omitted.
  *
  * @param body - Validated request body (`{ url?, data, status_code? }`).
- * @returns A JSON response echoing `body.data` at `body.status_code ?? 200`.
+ * @returns A promise of a JSON response echoing `body.data` at
+ *   `body.status_code ?? 200`, resolved once the entry is persisted.
  * @throws PayloadTooLargeError when the serialized body exceeds
  *   {@link MAX_CAPTURE_BYTES}.
  */
-export function register(body: EchoBody): Response {
+export async function register(body: EchoBody): Promise<Response> {
   const serialized = JSON.stringify(body);
   if (byteLength(serialized) > MAX_CAPTURE_BYTES) {
     throw new PayloadTooLargeError(
@@ -73,7 +73,7 @@ export function register(body: EchoBody): Response {
     status_code: body.status_code,
   };
 
-  setEntry(
+  await setEntry(
     body.url !== undefined ? normalizeUrl(body.url) : DEFAULT_ENTRY_KEY,
     entry,
   );
@@ -92,13 +92,15 @@ export function register(body: EchoBody): Response {
  * `status_code` applies).
  *
  * @param slug - Catch-all route segments following `/api/echo/`.
- * @returns A JSON response carrying the matched (or fallback) entry's `data`.
+ * @returns A promise of a JSON response carrying the matched (or fallback)
+ *   entry's `data`.
  * @throws NotFoundError when neither a matching entry nor a fallback entry is
  *   registered.
  */
-export function lookup(slug: string[]): Response {
+export async function lookup(slug: string[]): Promise<Response> {
   const url = normalizeUrl(`/${slug.join("/")}`);
-  const entry = getEntry(url) ?? getEntry(DEFAULT_ENTRY_KEY);
+  const registry = await getAllEntries();
+  const entry = registry[url] ?? registry[DEFAULT_ENTRY_KEY];
 
   if (!entry) {
     throw new NotFoundError(`No mock registered for "${url}"`);
@@ -106,7 +108,7 @@ export function lookup(slug: string[]): Response {
 
   const statusCode = entry.status_code ?? 200;
   const payload = entry.data;
-  console.log("ECHO =>", url, statusCode);
+  // console.log("ECHO =>", url, statusCode);
   return Response.json(payload, { status: statusCode });
 }
 
@@ -114,10 +116,11 @@ export function lookup(slug: string[]): Response {
  * Lists every registered mock entry as a `url -> { data, status_code }`
  * record. Includes entries persisted by previous server sessions.
  *
- * @returns A `200` JSON response mapping each normalized URL to its entry.
+ * @returns A promise of a `200` JSON response mapping each normalized URL to
+ *   its entry.
  */
-export function list(): Response {
-  return Response.json(getAllEntries(), { status: 200 });
+export async function list(): Promise<Response> {
+  return Response.json(await getAllEntries(), { status: 200 });
 }
 
 /**
@@ -129,11 +132,12 @@ export function list(): Response {
  * `200` with `cleared: 0`, making the call idempotent and safe to repeat in
  * setup/teardown scripts.
  *
- * @returns A `200` JSON response shaped `{ cleared: number }`, where `cleared`
- *   is the number of entries that existed immediately before the clear.
+ * @returns A promise of a `200` JSON response shaped `{ cleared: number }`,
+ *   where `cleared` is the number of entries that existed immediately before
+ *   the clear.
  */
-export function clear(): Response {
-  const cleared = Object.keys(getAllEntries()).length;
-  resetStore();
+export async function clear(): Promise<Response> {
+  const cleared = Object.keys(await getAllEntries()).length;
+  await resetStore();
   return Response.json({ cleared }, { status: 200 });
 }

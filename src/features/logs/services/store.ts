@@ -1,8 +1,12 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { MAX_LOGS_BYTES, type LogEntry } from "@/src/features/logs/types";
+import {
+  deleteJson,
+  enqueueWrite,
+  readJson,
+  writeJson,
+} from "@/src/shared/lib/storage/json-store";
 
 /** File name of the JSON array that persists captured logs. */
 const LOGS_FILE = "logs.json";
@@ -32,31 +36,27 @@ export function logsFilePath(): string {
 }
 
 /**
- * Reads and parses the persisted logs file. Never throws.
+ * Reads and parses the persisted logs document from S3 or the local file.
  *
- * A missing file, unparseable JSON, or well-formed JSON that is not an array
- * all yield an empty array, so a bad file never crashes the API.
+ * A missing document or well-formed JSON that is not an array yields an empty
+ * array. Unparseable JSON logs a warning and also yields an empty array.
+ * Configuration and I/O errors propagate.
  *
- * @param filePath - Absolute path of the logs JSON file to read.
+ * @param filePath - Local path of the logs JSON file.
  * @returns The stored entries in order, or `[]` when absent/corrupt.
  */
 async function loadFromFile(filePath: string): Promise<LogEntry[]> {
-  let raw: string;
+  let parsed: unknown;
   try {
-    raw = await readFile(/*turbopackIgnore: true*/ filePath, "utf8");
-  } catch {
-    return [];
-  }
-
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (Array.isArray(parsed)) {
-      return parsed as LogEntry[];
+    parsed = await readJson<unknown>(filePath, LOGS_FILE);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      console.warn(`[logs] Ignoring corrupt logs file at ${filePath}`);
+      return [];
     }
-  } catch {
-    console.warn(`[logs] Ignoring corrupt logs file at ${filePath}`);
+    throw error;
   }
-  return [];
+  return Array.isArray(parsed) ? (parsed as LogEntry[]) : [];
 }
 
 /**
@@ -82,53 +82,13 @@ function trimToCap(entries: LogEntry[]): {
 }
 
 /**
- * Tail of the in-process write queue. `appendLogEntries` is a read-modify-write
- * cycle; chaining the cycles makes each one observe its predecessor's result so
- * concurrent appends are not silently lost. Scoped to the single Node process.
- */
-let writeChain: Promise<void> = Promise.resolve();
-
-/**
- * Runs `task` after every queued write and queues it for the ones that follow.
- *
- * A rejected task must not stall the queue, so the chain is advanced past the
- * failure while the caller still receives the original result.
- */
-function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
-  const result = writeChain.then(task);
-  writeChain = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  return result;
-}
-
-/**
- * Atomically writes the whole log array to disk.
- *
- * Writes to a uniquely named temp file first, then renames it over the target,
- * so a crash mid-write cannot leave a truncated file and concurrent writes keep
- * independent temp paths. Creates parent directories as needed. A failed write
- * removes its orphan temp file and rethrows.
- */
-async function persist(filePath: string, entries: LogEntry[]): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(tmpPath, JSON.stringify(entries, null, 2), "utf8");
-    await rename(tmpPath, filePath);
-  } catch (error) {
-    await rm(tmpPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
-}
-
-/**
  * Appends entries to the store and persists the result.
  *
  * Loads the current array, concatenates the new entries on the end, evicts the
  * oldest entries until the serialized store fits within {@link MAX_LOGS_BYTES},
- * and atomically rewrites the file. Concurrent calls are serialized in-process.
+ * and rewrites the document. Persistent storage is Supabase S3 in production
+ * when configured, and the local `logs.json` file otherwise. Concurrent calls
+ * are serialized in-process.
  *
  * @param entries - Fully-formed entries (timestamps already stamped).
  * @returns `{ stored, dropped }` — the number appended and evicted respectively.
@@ -141,14 +101,14 @@ export async function appendLogEntries(
   return enqueueWrite(async () => {
     const existing = await loadFromFile(filePath);
     const { entries: trimmed, dropped } = trimToCap([...existing, ...entries]);
-    await persist(filePath, trimmed);
+    await writeJson(filePath, LOGS_FILE, trimmed);
     return { stored: entries.length, dropped };
   });
 }
 
 /**
- * Returns every stored log entry in insertion order, read straight from disk so
- * writes/clears in the same process are immediately visible. Never throws.
+ * Returns every stored log entry in insertion order, read straight from storage
+ * so writes/clears in the same process are immediately visible.
  *
  * @returns The stored entries, or `[]` when absent/corrupt.
  */
@@ -157,7 +117,7 @@ export async function readLogEntries(): Promise<LogEntry[]> {
 }
 
 /**
- * Removes the persisted logs file and reports how many entries it held.
+ * Removes the persisted logs document and reports how many entries it held.
  *
  * Counts before deleting so callers can report the number dropped. Clearing an
  * already empty store returns `0` and throws nothing (idempotent).
@@ -166,11 +126,14 @@ export async function readLogEntries(): Promise<LogEntry[]> {
  */
 export async function clearLogStore(): Promise<number> {
   const filePath = logsFilePath();
-  const cleared = (await loadFromFile(filePath)).length;
-  try {
-    await rm(filePath, { force: true });
-  } catch {
-    // Best effort — an absent or unremovable file is non-fatal.
-  }
-  return cleared;
+
+  return enqueueWrite(async () => {
+    const cleared = (await loadFromFile(filePath)).length;
+    try {
+      await deleteJson(filePath, LOGS_FILE);
+    } catch {
+      // Best effort — an absent or unremovable document is non-fatal.
+    }
+    return cleared;
+  });
 }
