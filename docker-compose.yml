@@ -1,0 +1,36 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mock-api:local
+    ports:
+      - "3000:3000"
+    # Secrets stay out of the image; copy .env.sample to .env first.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      HOSTNAME: 0.0.0.0
+      # Keep the local JSON stores on the named volume, not the image layer.
+      LOGS_DATA_DIR: /app/data/logs
+      PAYLOAD_DATA_DIR: /app/data/echo
+      ECHO_REGISTRY_FILE: /app/data/echo
+    volumes:
+      - app-data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  app-data:

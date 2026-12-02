@@ -18,6 +18,22 @@ Open [http://localhost:3000](http://localhost:3000) with your browser to see the
 
 You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
 
+## Docker
+
+Copy the sample environment file, then build and start the app:
+
+```bash
+cp .env.sample .env
+docker compose up -d --build
+curl http://localhost:3000/api/health
+```
+
+The image uses Next.js standalone output, so only the built server and its
+traced dependencies ship. `.env` is loaded at runtime (never baked into the
+image); set all five `SUPABASE_S3_*` variables or none — a partial set fails
+fast. Local JSON stores live on the `app-data` volume, so
+`docker compose down` keeps them (`down -v` deletes them).
+
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
 ## Learn More
