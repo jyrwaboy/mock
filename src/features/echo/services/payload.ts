@@ -205,13 +205,14 @@ export async function deletePayload(key: string): Promise<boolean> {
  */
 export async function clearPayloads(): Promise<number> {
   const filePath = payloadFilePath();
-  const cleared = Object.keys(await loadFromFile(filePath)).length;
 
-  try {
-    await deleteJson(filePath, PAYLOAD_OBJECT_KEY);
-  } catch {
-    // Best effort — an absent or unremovable document is a non-fatal condition.
-  }
-
-  return cleared;
+  return enqueueWrite(async () => {
+    const cleared = Object.keys(await loadFromFile(filePath)).length;
+    try {
+      await deleteJson(filePath, PAYLOAD_OBJECT_KEY);
+    } catch {
+      // Best effort — an absent or unremovable document is a non-fatal condition.
+    }
+    return cleared;
+  });
 }

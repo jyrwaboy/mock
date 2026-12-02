@@ -3,6 +3,7 @@ import path from "node:path";
 import { MAX_LOGS_BYTES, type LogEntry } from "@/src/features/logs/types";
 import {
   deleteJson,
+  enqueueWrite,
   readJson,
   writeJson,
 } from "@/src/shared/lib/storage/json-store";
@@ -81,28 +82,6 @@ function trimToCap(entries: LogEntry[]): {
 }
 
 /**
- * Tail of the in-process write queue. `appendLogEntries` is a read-modify-write
- * cycle; chaining the cycles makes each one observe its predecessor's result so
- * concurrent appends are not silently lost. Scoped to the single Node process.
- */
-let writeChain: Promise<void> = Promise.resolve();
-
-/**
- * Runs `task` after every queued write and queues it for the ones that follow.
- *
- * A rejected task must not stall the queue, so the chain is advanced past the
- * failure while the caller still receives the original result.
- */
-function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
-  const result = writeChain.then(task);
-  writeChain = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  return result;
-}
-
-/**
  * Appends entries to the store and persists the result.
  *
  * Loads the current array, concatenates the new entries on the end, evicts the
@@ -147,11 +126,14 @@ export async function readLogEntries(): Promise<LogEntry[]> {
  */
 export async function clearLogStore(): Promise<number> {
   const filePath = logsFilePath();
-  const cleared = (await loadFromFile(filePath)).length;
-  try {
-    await deleteJson(filePath, LOGS_FILE);
-  } catch {
-    // Best effort — an absent or unremovable document is non-fatal.
-  }
-  return cleared;
+
+  return enqueueWrite(async () => {
+    const cleared = (await loadFromFile(filePath)).length;
+    try {
+      await deleteJson(filePath, LOGS_FILE);
+    } catch {
+      // Best effort — an absent or unremovable document is non-fatal.
+    }
+    return cleared;
+  });
 }

@@ -112,5 +112,9 @@ export async function getAllEntries(): Promise<EchoRegistry> {
  * absent document is not an error.
  */
 export async function resetStore(): Promise<void> {
-  await deleteJson(registryFilePath(), REGISTRY_OBJECT_KEY);
+  // Queued so a concurrent `setEntry` cannot land after the delete and
+  // resurrect entries the clear already reported as removed.
+  await enqueueWrite(async () => {
+    await deleteJson(registryFilePath(), REGISTRY_OBJECT_KEY);
+  });
 }

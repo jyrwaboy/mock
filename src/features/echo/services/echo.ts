@@ -7,7 +7,6 @@ import type { EchoEntry } from "@/src/features/echo/types";
 import {
   DEFAULT_ENTRY_KEY,
   getAllEntries,
-  getEntry,
   resetStore,
   setEntry,
 } from "./store";
@@ -100,8 +99,8 @@ export async function register(body: EchoBody): Promise<Response> {
  */
 export async function lookup(slug: string[]): Promise<Response> {
   const url = normalizeUrl(`/${slug.join("/")}`);
-  const entry =
-    (await getEntry(url)) ?? (await getEntry(DEFAULT_ENTRY_KEY));
+  const registry = await getAllEntries();
+  const entry = registry[url] ?? registry[DEFAULT_ENTRY_KEY];
 
   if (!entry) {
     throw new NotFoundError(`No mock registered for "${url}"`);
